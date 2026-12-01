@@ -39,11 +39,27 @@ func (h *HashicorpVault) processFn(message []byte) {
 		return
 	}
 	basePath := msg.AuthResponse.MountPoint
+	// OpenBao namespaces prefix the mount_point (e.g. "prod/k8s/") while
+	// request.path is namespace-relative ("k8s/data/..."), so the full
+	// mount_point may not appear in the path. Match on the mount name only
+	// (the last path segment) and bail out cleanly instead of panicking
+	// when the path does not contain it.
+	mountName := basePath
+	if idx := strings.LastIndex(strings.TrimSuffix(basePath, "/"), "/"); idx >= 0 {
+		mountName = basePath[idx+1:]
+	}
+	mountPrefix := strings.TrimSuffix(mountName, "/") + "/"
+	parts := strings.SplitN(msg.AuthRequest.Path, mountPrefix, 2)
+	if len(parts) < 2 {
+		h.logger.V(1).Info("Path does not contain the KV mount point - ignoring", "path", msg.AuthRequest.Path, "mountPoint", basePath)
+		return
+	}
 	// Removing "data" if any
-	path := strings.TrimPrefix(strings.Split(msg.AuthRequest.Path, basePath)[1], "data/")
+	path := strings.TrimPrefix(parts[1], "data/")
 	switch msg.AuthRequest.Operation {
-	case "create":
-	case "update":
+	// Both a fresh create and an update to an existing key must trigger a
+	// sync (an ExternalSecret may be waiting on a key that was just created).
+	case "create", "update":
 		h.logger.V(1).Info("Received Valid Message", "Message", msg)
 		event := events.SecretRotationEvent{
 			SecretIdentifier:  path,
