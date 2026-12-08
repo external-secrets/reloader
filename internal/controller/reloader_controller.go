@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/external-secrets/reloader/api/v1alpha1"
@@ -32,6 +33,7 @@ const (
 	reloaderFinalizer               = "reloader.external-secrets.io/finalizer"
 	// eventChannelBufferSize buffers events from multiple concurrent webhook routes.
 	eventChannelBufferSize = 256
+	eventWorkerCount       = 4
 )
 
 // ReloaderReconciler reconciles an Reloader object
@@ -49,13 +51,13 @@ type ReloaderReconciler struct {
 }
 
 // NewReloaderReconciler creates a new ReloaderReconciler with the default factory.
-func NewReloaderReconciler(client client.Client, scheme *runtime.Scheme, hook *webhook.WebhookServer) *ReloaderReconciler {
+func NewReloaderReconciler(c client.Client, apiReader client.Reader, scheme *runtime.Scheme, hook *webhook.WebhookServer) *ReloaderReconciler {
 	return &ReloaderReconciler{
-		Client:        client,
+		Client:        c,
 		Scheme:        scheme,
 		webhookServer: hook,
 		eventChan:     make(chan events.SecretRotationEvent, eventChannelBufferSize),
-		eventHandler:  handler.NewEventHandler(client),
+		eventHandler:  handler.NewEventHandler(c, apiReader),
 	}
 }
 
@@ -64,20 +66,15 @@ func (r *ReloaderReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.listenerManager = listener.NewListenerManager(ctx, r.eventChan, r.Client, log.FromContext(ctx), r.webhookServer)
 
-	// Start a goroutine to process events
-	go r.processEvents(ctx)
-
-	// Graceful shutdown
-	err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-		<-ctx.Done()
+	err := mgr.Add(manager.RunnableFunc(func(managerCtx context.Context) error {
+		waitForWorkers := startEventWorkers(managerCtx, r.eventChan, r.eventHandler.HandleEvent)
+		defer waitForWorkers()
+		<-managerCtx.Done()
 		cancel()
-		err := r.listenerManager.StopAll()
-		if err != nil {
-			return err
-		}
-		return nil
+		return r.listenerManager.StopAll()
 	}))
 	if err != nil {
+		cancel()
 		return err
 	}
 
@@ -189,25 +186,27 @@ func (r *ReloaderReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, nil
 }
 
-// processEvents listens for SecretRotationEvents and handles them.
-func (r *ReloaderReconciler) processEvents(ctx context.Context) {
+func startEventWorkers(ctx context.Context, eventChan <-chan events.SecretRotationEvent, handleEvent func(context.Context, events.SecretRotationEvent) error) func() {
 	logger := log.FromContext(ctx)
-	for {
-		select {
-		case event := <-r.eventChan:
-			// Since events can take time to be processed due to waitFor conditions,
-			// we should dispatch events on their own goroutine.
-			// TODO[gusfcarvalho]: are there any possible conflicts with this?
-			go func() {
-				err := r.eventHandler.HandleEvent(ctx, event)
-				if err != nil {
-					logger.Error(err, "Failed to handle SecretRotationEvent", "SecretIdentifier", event.SecretIdentifier, "Source", event.TriggerSource)
+	var workers sync.WaitGroup
+	for range eventWorkerCount {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case event, ok := <-eventChan:
+					if !ok {
+						return
+					}
+					if err := handleEvent(ctx, event); err != nil {
+						logger.Error(err, "Failed to handle SecretRotationEvent", "SecretIdentifier", event.SecretIdentifier, "Source", event.TriggerSource)
+					}
 				}
-			}()
-		case <-ctx.Done():
-			return
-		}
+			}
+		})
 	}
+	return workers.Wait
 }
 
 // isResourceNew checks if the given Reloader resource is new by checking the presence of the processed annotation.

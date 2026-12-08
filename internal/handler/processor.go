@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -15,24 +16,44 @@ import (
 type EventHandler struct {
 	ctx    context.Context
 	client client.Client
+	mu     sync.RWMutex
 	cache  []esov1alpha1.DestinationToWatch
 }
 
-func NewEventHandler(client client.Client) *EventHandler {
+type destinationClient struct {
+	client.Client
+	apiReader client.Reader
+}
+
+func (c destinationClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	// A cached LIST starts an informer for the entire kind, even with a label selector.
+	if options.LabelSelector != nil && !options.LabelSelector.Empty() {
+		return c.apiReader.List(ctx, list, opts...)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func NewEventHandler(c client.Client, apiReader client.Reader) *EventHandler {
 	ctx := context.Background()
 	return &EventHandler{
 		ctx:    ctx,
-		client: client,
+		client: destinationClient{Client: c, apiReader: apiReader},
 	}
 }
 
 func (h *EventHandler) UpdateDestinationsToWatch(watch []esov1alpha1.DestinationToWatch) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.cache = watch
 }
 
 func (h *EventHandler) HandleEvent(ctx context.Context, event events.SecretRotationEvent) error {
 	logger := log.FromContext(ctx)
-	for _, watchCriteria := range h.cache {
+	h.mu.RLock()
+	destinations := h.cache
+	h.mu.RUnlock()
+	for _, watchCriteria := range destinations {
 
 		prov := schema.GetProvider(watchCriteria.Type)
 		if prov == nil {

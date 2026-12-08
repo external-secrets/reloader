@@ -10,11 +10,10 @@ import (
 
 type Provider struct{}
 
-func (p *Provider) NewHandler(ctx context.Context, client client.Client, cache v1alpha1.DestinationToWatch) schema.Handler {
+func (p *Provider) NewHandler(ctx context.Context, client client.Client, _ v1alpha1.DestinationToWatch) schema.Handler {
 	h := &Handler{
-		ctx:              ctx,
-		client:           client,
-		destinationCache: cache,
+		ctx:    ctx,
+		client: client,
 	}
 	h.applyFn = h._apply
 	h.referenceFn = h._references

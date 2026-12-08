@@ -153,6 +153,8 @@ func (h *Handler) _waitFor(obj client.Object) error {
 
 	for {
 		select {
+		case <-h.ctx.Done():
+			return h.ctx.Err()
 		case <-timeout:
 			return fmt.Errorf("timeout waiting for deployment %s/%s rollout to complete", deployment.Namespace, deployment.Name)
 		case <-ticker.C:
