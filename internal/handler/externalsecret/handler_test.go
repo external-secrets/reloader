@@ -2,15 +2,19 @@ package externalsecret
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	esov1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/external-secrets/reloader/api/v1alpha1"
+	"github.com/external-secrets/reloader/internal/events"
 )
 
 func externalSecretWithTemplateFromConfigMap(name string, configMapName string) *esov1.ExternalSecret {
@@ -94,14 +98,9 @@ func newHandlerWithDefaults() *Handler {
 	ctx := context.Background()
 	scheme := newScheme()
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
-	dest := v1alpha1.DestinationToWatch{
-		Type:           "ExternalSecret",
-		ExternalSecret: &v1alpha1.ExternalSecretDestination{},
-	}
 	h := &Handler{
-		ctx:              ctx,
-		client:           c,
-		destinationCache: dest,
+		ctx:    ctx,
+		client: c,
 	}
 	h.referenceFn = h._references
 	return h
@@ -111,6 +110,93 @@ func newScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	_ = esov1.AddToScheme(scheme)
 	return scheme
+}
+
+func TestFilterExternalSecrets(t *testing.T) {
+	scheme := newScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	secret := func(namespace, name, team string) client.Object {
+		return &esov1.ExternalSecret{ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace, Name: name, Labels: map[string]string{"team": team, "reload": "enabled"},
+		}}
+	}
+	objects := []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "foo", Labels: map[string]string{"region": "east"}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "bar"}},
+		secret("foo", "app", "a"), secret("foo", "other", "a"),
+		secret("bar", "app", "a"), secret("foo", "unused", "b"),
+	}
+	allNames := []string{"bar/app", "foo/app", "foo/other", "foo/unused"}
+	for _, tc := range []struct {
+		name          string
+		criteria      v1alpha1.ExternalSecretDestination
+		wantSelectors []string
+		wantNames     []string
+	}{
+		{name: "omitted selector", wantSelectors: []string{""}, wantNames: allNames},
+		{
+			name:          "empty selector",
+			criteria:      v1alpha1.ExternalSecretDestination{LabelSelectors: &metav1.LabelSelector{}},
+			wantSelectors: []string{""},
+			wantNames:     allNames,
+		},
+		{
+			name: "invalid selector skips this destination before listing",
+			criteria: v1alpha1.ExternalSecretDestination{LabelSelectors: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "team", Operator: "invalid"}},
+			}},
+		},
+		{
+			name: "invalid namespace selector skips this destination before listing",
+			criteria: v1alpha1.ExternalSecretDestination{NamespaceSelectors: []metav1.LabelSelector{{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "region", Operator: "invalid"}},
+			}}},
+		},
+		{
+			name: "labels and expressions sent with list, namespace and names still applied",
+			criteria: v1alpha1.ExternalSecretDestination{
+				LabelSelectors: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"reload": "enabled"},
+					MatchExpressions: []metav1.LabelSelectorRequirement{
+						{Key: "team", Operator: metav1.LabelSelectorOpIn, Values: []string{"a"}},
+					},
+				},
+				NamespaceSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{"region": "east"}}},
+				Names:              []string{"app", "unused"},
+			},
+			wantSelectors: []string{"reload=enabled,team in (a)"},
+			wantNames:     []string{"foo/app"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var selectors []string
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					options := (&client.ListOptions{}).ApplyOptions(opts)
+					selectors = append(selectors, options.AsListOptions().LabelSelector)
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
+			h := &Handler{ctx: t.Context(), client: c}
+			objs, err := h.Filter(&v1alpha1.DestinationToWatch{ExternalSecret: &tc.criteria}, events.SecretRotationEvent{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(selectors, tc.wantSelectors) {
+				t.Fatalf("list selectors = %q, want %q", selectors, tc.wantSelectors)
+			}
+			var names []string
+			for _, obj := range objs {
+				names = append(names, client.ObjectKeyFromObject(obj).String())
+			}
+			slices.Sort(names)
+			if !slices.Equal(names, tc.wantNames) {
+				t.Errorf("matching ExternalSecrets = %v, want %v", names, tc.wantNames)
+			}
+		})
+	}
 }
 
 // TestHandler_References_TemplateFromConfigMap verifies that an ExternalSecret

@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"testing"
+	"testing/synctest"
 
 	esv1 "github.com/external-secrets/external-secrets/apis/externalsecrets/v1"
 	"github.com/external-secrets/reloader/internal/events"
@@ -49,7 +51,8 @@ var _ = Describe("Reloader Controller", func() {
 	)
 
 	BeforeEach(func() {
-		ctx = context.Background()
+		var stopWorkers context.CancelFunc
+		ctx, stopWorkers = context.WithCancel(context.Background())
 		scheme = runtime.NewScheme()
 		Expect(esov1.AddToScheme(scheme)).To(Succeed())
 		Expect(esv1.AddToScheme(scheme)).To(Succeed())
@@ -58,7 +61,7 @@ var _ = Describe("Reloader Controller", func() {
 
 		eventChan = make(chan events.SecretRotationEvent, 10)
 		manager := listener.NewListenerManager(ctx, eventChan, fakeClient, log.FromContext(ctx), nil)
-		eventHandler := handler.NewEventHandler(fakeClient)
+		eventHandler := handler.NewEventHandler(fakeClient, fakeClient)
 
 		reconciler = &ReloaderReconciler{
 			Client:          fakeClient,
@@ -68,7 +71,11 @@ var _ = Describe("Reloader Controller", func() {
 			eventHandler:    eventHandler,
 		}
 
-		go reconciler.processEvents(ctx)
+		waitForWorkers := startEventWorkers(ctx, reconciler.eventChan, reconciler.eventHandler.HandleEvent)
+		DeferCleanup(func() {
+			stopWorkers()
+			waitForWorkers()
+		})
 
 		config = &esov1.Config{
 			ObjectMeta: metav1.ObjectMeta{
@@ -315,6 +322,70 @@ var _ = Describe("Reloader Controller", func() {
 		})
 	})
 })
+
+func TestEventWorkerLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const total = eventWorkerCount * 3
+		queue := make(chan events.SecretRotationEvent, total)
+		for i := range total {
+			queue <- events.SecretRotationEvent{SecretIdentifier: fmt.Sprint(i)}
+		}
+
+		release := make(chan struct{})
+		completed := make(chan string, total)
+		waitForWorkers := startEventWorkers(ctx, queue, func(ctx context.Context, event events.SecretRotationEvent) error {
+			select {
+			case <-release:
+				completed <- event.SecretIdentifier
+			case <-ctx.Done():
+			}
+			return nil
+		})
+		synctest.Wait()
+		if got := len(queue); got != total-eventWorkerCount {
+			t.Fatalf("with all workers blocked, %d events are queued, want %d", got, total-eventWorkerCount)
+		}
+
+		close(release)
+		synctest.Wait()
+		close(completed)
+		seen := make(map[string]bool)
+		for id := range completed {
+			if seen[id] {
+				t.Fatalf("processed event %q twice", id)
+			}
+			seen[id] = true
+		}
+		if len(seen) != total {
+			t.Fatalf("processed %d events, want %d", len(seen), total)
+		}
+		cancel()
+		waitForWorkers()
+	})
+}
+
+func TestEventWorkersStopOnCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		queue := make(chan events.SecretRotationEvent, eventWorkerCount+1)
+		for range cap(queue) {
+			queue <- events.SecretRotationEvent{}
+		}
+		waitForWorkers := startEventWorkers(ctx, queue, func(ctx context.Context, _ events.SecretRotationEvent) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		synctest.Wait()
+		cancel()
+		waitForWorkers()
+		if got := len(queue); got != 1 {
+			t.Fatalf("%d events left after cancellation, want 1", got)
+		}
+	})
+}
 
 func assertAnnotations(fakeClient client.Client, secretName string) {
 	updatedES := &esv1.ExternalSecret{}

@@ -100,12 +100,12 @@ func (h *Handler[T]) Start() error {
 			}
 			// Safe to send event
 			h.VersionMap.Store(types.NamespacedName{Namespace: secret.GetNamespace(), Name: secret.GetName()}, version)
-			h.EventChan <- events.SecretRotationEvent{
+			h.publish(events.SecretRotationEvent{
 				SecretIdentifier:  secret.GetName(),
 				Namespace:         secret.GetNamespace(),
 				RotationTimestamp: time.Now().Format(time.RFC3339),
 				TriggerSource:     fmt.Sprintf("%s/%s", schema.KUBERNETES_SECRET, secret.GetName()),
-			}
+			})
 			return nil
 		}), opts...).
 		Complete(reconcile.Func(func(ctx context.Context, r reconcile.Request) (reconcile.Result, error) {
@@ -122,6 +122,16 @@ func (h *Handler[T]) Start() error {
 		}
 	}()
 	return nil
+}
+
+func (h *Handler[T]) publish(event events.SecretRotationEvent) {
+	if h.Ctx.Err() != nil {
+		return
+	}
+	select {
+	case h.EventChan <- event:
+	case <-h.Ctx.Done():
+	}
 }
 
 // Stop stops the Watch by closing the stop channel.

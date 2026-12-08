@@ -130,6 +130,7 @@ func main() {
 
 	if err = (controller.NewReloaderReconciler(
 		mgr.GetClient(),
+		mgr.GetAPIReader(),
 		mgr.GetScheme(),
 		notificationWebhook,
 	)).SetupWithManager(mgr); err != nil {

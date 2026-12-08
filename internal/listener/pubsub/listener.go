@@ -71,8 +71,13 @@ func processMessage(eventChannel chan events.SecretRotationEvent, logger logr.Lo
 			event.SecretIdentifier = name
 			event.RotationTimestamp = msgTime
 			event.TriggerSource = schema.GOOGLE_PUB_SUB
-			eventChannel <- event
-			logger.Info("Published event to eventChan", "Event", event)
+			select {
+			case eventChannel <- event:
+				logger.Info("Published event to eventChan", "Event", event)
+			case <-ctx.Done():
+				m.Nack()
+				return
+			}
 		default:
 		}
 		m.Ack()
